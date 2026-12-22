@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Component, useCallback, useEffect, useMemo, useState } from 'react';
 import portalLogo from '../img/logo.png';
 import lisFooterLogo from '../img/logo-lis-footer.png';
 import lisLogo from '../img/lis_black.jpg';
@@ -7,13 +7,68 @@ const pillars = [
   { id: 'seguridad', label: 'Seguridad', emoji: '🛡️', color: '#9c1414', textColor: '#ffffff' },
   { id: 'gente-organizacion', label: 'Gente', emoji: '👥', color: '#204f9c', textColor: '#ffffff' },
   { id: 'gestion-mejora', label: 'Gestión', emoji: '📈', color: '#b12c6f', textColor: '#ffffff' },
-  { id: 'calidad', label: 'Calidad', emoji: '✅', color: '#f8fafc', textColor: '#ffffff' },
+  { id: 'calidad', label: 'Calidad', emoji: '✅', color: '#5856d6', textColor: '#ffffff' },
   { id: 'mantenimiento', label: 'Mantenimiento', emoji: '🔧', color: '#4f525a', textColor: '#ffffff' },
   { id: 'medio-ambiente', label: 'Medio Ambiente', emoji: '🌿', color: '#188841', textColor: '#ffffff' },
   { id: 'logistica', label: 'Logística', emoji: '📦', color: '#783a13', textColor: '#ffffff' },
 ];
 
 const apiBaseUrl = (import.meta.env.VITE_API_URL || '').replace(/\/$/, '');
+const REQUEST_TIMEOUT_MS = 10000;
+
+function safeUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || rawUrl.length > 2000) return null;
+  try {
+    const parsed = new URL(rawUrl, window.location.origin);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
+
+function sanitizeLinkItem(item) {
+  if (!item || typeof item !== 'object') return null;
+  const url = safeUrl(item.url);
+  const label = typeof item.label === 'string' ? item.label.replace(/\s+/g, ' ').trim().slice(0, 160) : '';
+  if (!url || !label) return null;
+  return { label, url };
+}
+
+function sanitizeLinkGroup(group) {
+  if (!group || typeof group !== 'object') return undefined;
+  const items = (Array.isArray(group.items) ? group.items : [])
+    .map(sanitizeLinkItem)
+    .filter(Boolean)
+    .slice(0, 60);
+  if (items.length === 0) return undefined;
+  return {
+    title: typeof group.title === 'string' ? group.title.trim().slice(0, 160) : '',
+    items,
+  };
+}
+
+function sanitizeText(value, fallback = '') {
+  return typeof value === 'string' ? value.trim().slice(0, 2000) : fallback;
+}
+
+function normalizePillar(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  return {
+    id: sanitizeText(raw.id).slice(0, 60),
+    title: sanitizeText(raw.title, 'Pilar'),
+    subtitle: sanitizeText(raw.subtitle),
+    description: sanitizeText(raw.description),
+    module: sanitizeText(raw.module),
+    metrics: (Array.isArray(raw.metrics) ? raw.metrics : [])
+      .filter((metric) => typeof metric === 'string' && metric.trim())
+      .map((metric) => metric.trim().slice(0, 160))
+      .slice(0, 20),
+    formats: sanitizeLinkGroup(raw.formats),
+    programs: sanitizeLinkGroup(raw.programs),
+    visuals: sanitizeLinkGroup(raw.visuals),
+  };
+}
 
 const pillarVisualAssets = {
   seguridad: [
@@ -72,6 +127,36 @@ const pillarVisualAssets = {
   ],
 };
 
+class ErrorBoundary extends Component {
+  constructor(props) {
+    super(props);
+    this.state = { hasError: false };
+  }
+
+  static getDerivedStateFromError() {
+    return { hasError: true };
+  }
+
+  componentDidCatch(error) {
+    console.error('Error de renderizado:', error);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="app-shell">
+          <main className="content">
+            <div className="status error">
+              Ocurrió un problema al mostrar el portal. Recarga la página para continuar.
+            </div>
+          </main>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 function App() {
   const [activePillar, setActivePillar] = useState(null);
   const [loading, setLoading] = useState(false);
@@ -82,6 +167,15 @@ function App() {
     () => (activePillar ? pillarVisualAssets[activePillar.id] || [] : []),
     [activePillar]
   );
+
+  const activeLabel = useMemo(() => {
+    if (!activePillar) return 'ABI VALLE';
+    return (
+      pillars.find((pillar) => pillar.id === activePillar.id)?.label ||
+      activePillar.title ||
+      'ABI VALLE'
+    );
+  }, [activePillar]);
 
   const accentStyle = useMemo(
     () =>
@@ -96,17 +190,40 @@ function App() {
   );
 
   const loadPillar = useCallback(async (id) => {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
     setLoading(true);
     setError(null);
     try {
-      const response = await fetch(`${apiBaseUrl}/api/pillars/${encodeURIComponent(id)}`);
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error || 'No se pudo cargar el pilar');
-      setActivePillar(data);
+      const response = await fetch(`${apiBaseUrl}/api/pillars/${encodeURIComponent(id)}`, {
+        method: 'GET',
+        credentials: 'omit',
+        headers: { Accept: 'application/json' },
+        signal: controller.signal,
+      });
+      const data = await response.json().catch(() => null);
+      if (!response.ok) {
+        throw new Error(
+          data && typeof data.error === 'string' ? data.error : 'No se pudo cargar el pilar'
+        );
+      }
+      const pillar = normalizePillar(data);
+      if (!pillar) throw new Error('El servidor devolvió una respuesta inválida');
+      const localPillar = pillars.find((item) => item.id === pillar.id);
+      setActivePillar({
+        ...pillar,
+        color: localPillar?.color || '#0071e3',
+        textColor: localPillar?.textColor || '#ffffff',
+      });
     } catch (err) {
-      setError(err.message);
+      if (err.name === 'AbortError') {
+        setError('La solicitud tardó demasiado. Inténtalo de nuevo.');
+      } else {
+        setError(err.message || 'No se pudo cargar el pilar');
+      }
       setActivePillar(null);
     } finally {
+      clearTimeout(timeoutId);
       setLoading(false);
     }
   }, []);
@@ -172,7 +289,7 @@ function App() {
             <p>{activePillar?.subtitle || 'Explora cada pilar para revisar indicadores y acciones operativas.'}</p>
           </div>
           <div className="hero-badge" style={accentStyle}>
-            {activePillar ? activePillar.label : 'ABI VALLE'}
+            {activeLabel}
           </div>
           <img className="hero-brand-image" src={lisFooterLogo} alt="Logística inteligente" />
         </header>
@@ -181,7 +298,7 @@ function App() {
         {error && <div className="status error">{error}</div>}
 
         {activePillar && !loading && (
-          <section className="panel-grid">
+          <section className="panel-grid" style={accentStyle}>
             <article className="panel-card fade-in">
               <div className="panel-label" style={accentStyle}>Descripción</div>
               <p>{activePillar.description}</p>
@@ -204,7 +321,7 @@ function App() {
                 <ul className="format-links">
                   {activePillar.formats.items.map((item) => (
                     <li key={item.url}>
-                      <a href={item.url} target="_blank" rel="noreferrer">
+                      <a href={item.url} target="_blank" rel="noopener noreferrer">
                         {item.label}
                       </a>
                     </li>
@@ -220,7 +337,7 @@ function App() {
                 <ul className="program-links">
                   {activePillar.programs.items.map((item) => (
                     <li key={item.url}>
-                      <a className="program-link" href={item.url} target="_blank" rel="noreferrer">
+                      <a className="program-link" href={item.url} target="_blank" rel="noopener noreferrer">
                         {item.label}
                       </a>
                     </li>
@@ -236,7 +353,7 @@ function App() {
                 <ul className="visual-links">
                   {activePillar.visuals.items.map((item) => (
                     <li key={item.url}>
-                      <a className="visual-link" href={item.url} target="_blank" rel="noreferrer">
+                      <a className="visual-link" href={item.url} target="_blank" rel="noopener noreferrer">
                         {item.label}
                       </a>
                     </li>
@@ -274,4 +391,10 @@ function App() {
   );
 }
 
-export default App;
+export default function PortalApp() {
+  return (
+    <ErrorBoundary>
+      <App />
+    </ErrorBoundary>
+  );
+}
